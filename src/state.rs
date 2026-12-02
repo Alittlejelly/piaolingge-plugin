@@ -62,6 +62,13 @@ pub struct AppState {
     pub ack_token: u64,
     pub ack_waiting: bool,
     pub ack_timer: Option<u64>,
+    /// 自动同步：定期向手环要一次票夹（手机 App 推到表上的票就会自动收进来）
+    pub poll_enabled: bool,
+    /// 已经在等上一次导出的回包，别叠加请求
+    pub sync_waiting: bool,
+    pub sync_timer: Option<u64>,
+    /// 上次同步成功的时间（毫秒）
+    pub last_sync_ms: u64,
     /// 录入表单的字段值（key 与 ui::fields_for 里的字段一一对应）。
     /// 用 key-value 而不是固定几个字段：不同类型的票要填的东西不一样
     /// （取餐码只要商家+码，火车票要出发/到达/时刻/座位）。
@@ -105,6 +112,10 @@ pub fn state() -> &'static Mutex<AppState> {
             ack_token: 0,
             ack_waiting: false,
             ack_timer: None,
+            poll_enabled: true,
+            sync_waiting: false,
+            sync_timer: None,
+            last_sync_ms: 0,
             form_values: Vec::new(),
             form_type: TicketType::Meal,
             form_key: 0,

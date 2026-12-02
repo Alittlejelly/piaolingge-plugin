@@ -107,6 +107,8 @@ pub async fn handle_ui_event(event_id: &str, event: ui::Event, payload: &str) {
         if let Ok(i) = rest.parse::<usize>() {
             toggle_used(i);
             rerender();
+            // 本地改了就往手环推一次，免得下一轮自动同步又把它按环上的旧状态盖回来
+            push_quietly().await;
         }
         return;
     }
@@ -120,6 +122,8 @@ pub async fn handle_ui_event(event_id: &str, event: ui::Event, payload: &str) {
         if let Ok(i) = rest.parse::<usize>() {
             remove_ticket(i);
             rerender();
+            // 本地删了也要让手环删（否则下一轮自动同步会把它同步回来）
+            push_quietly().await;
         }
         return;
     }
@@ -175,6 +179,17 @@ pub async fn handle_ui_event(event_id: &str, event: ui::Event, payload: &str) {
         }
         EVENT_ADD_CLIPBOARD => add_from_clipboard().await,
         EVENT_PUSH => push_flow().await,
+        EVENT_TOGGLE_POLL => {
+            let mut st = state::lock();
+            st.poll_enabled = !st.poll_enabled;
+            st.status = if st.poll_enabled {
+                "自动同步已开启：每 60 秒向手环要一次票夹".into()
+            } else {
+                "自动同步已关闭".into()
+            };
+            drop(st);
+            rerender();
+        }
         EVENT_READ_BAND => read_band_flow().await,
         EVENT_CLEAR_BAND => clear_band_flow().await,
         _ => {}
@@ -468,6 +483,8 @@ async fn submit_form() {
         st.status = format!("已添加「{label}」，类型{type_label}{note}");
     }
     rerender();
+    // 加完直接推一次：环上的票夹是插件/App 共同的真相，早推过去下一轮自动同步就不会抹掉它
+    push_quietly().await;
 }
 
 /// 录入卡：给演唱会票挑一张封面图，先存着，点「添加」时一起落到票上
@@ -775,6 +792,10 @@ async fn push_flow() {
 /// 等回执的时长 + 定时器 payload 前缀
 pub const ACK_TIMEOUT_PREFIX: &str = "piaolingge_ack_timeout:";
 pub const ACK_TIMEOUT_MS: u64 = 3000;
+/// 自动同步（定期向手环要票夹）的定时器 payload 与间隔
+pub const POLL_PAYLOAD: &str = "band_poll";
+pub const POLL_INTERVAL_MS: u64 = 60_000;
+pub const EVENT_TOGGLE_POLL: &str = "pg_toggle_poll";
 
 /// 推完迟迟没有 ack：说明手环上的应用没在前台（通道不通）。
 /// 这时候顺手把「票灵阁」拉起来——它启动后会自己发 request，插件回推整表。
@@ -1004,6 +1025,9 @@ struct Snapshot {
     form_qr: String,
     /// 录入卡里已经导入的封面文件名（空表示还没导入）
     form_poster_name: String,
+    /// 自动同步开关 + 上次同步的文案
+    poll_enabled: bool,
+    last_sync_text: String,
 }
 
 fn snapshot(st: &AppState) -> Snapshot {
@@ -1042,6 +1066,26 @@ fn snapshot(st: &AppState) -> Snapshot {
             .map(|(_, v)| v.clone())
             .unwrap_or_default(),
         form_poster_name: st.form_poster_name.clone(),
+        poll_enabled: st.poll_enabled,
+        last_sync_text: ago_text(st.last_sync_ms),
+    }
+}
+
+/// 「上次同步」的人话文案
+fn ago_text(ms: u64) -> String {
+    if ms == 0 {
+        return "还没同步过".into();
+    }
+    let now = state::now_ms();
+    let secs = now.saturating_sub(ms) / 1000;
+    if secs < 60 {
+        "刚刚".into()
+    } else if secs < 3600 {
+        format!("{} 分钟前", secs / 60)
+    } else if secs < 86400 {
+        format!("{} 小时前", secs / 3600)
+    } else {
+        format!("{} 天前", secs / 86400)
     }
 }
 
@@ -1420,6 +1464,30 @@ pub fn build_main_ui() -> ui::Element {
             .margin_bottom(12),
         )
         .child(action_button("从手环读取票夹", EVENT_READ_BAND, CARD_HI).margin_bottom(12))
+        .child(
+            text(
+                &format!(
+                    "自动同步：{}（每 60 秒向手环要一次票夹）　上次：{}",
+                    if snap.poll_enabled { "开" } else { "关" },
+                    snap.last_sync_text
+                ),
+                12,
+                MUTED,
+            )
+            .margin_bottom(6),
+        )
+        .child(
+            small_button(
+                if snap.poll_enabled {
+                    "关闭自动同步"
+                } else {
+                    "开启自动同步"
+                },
+                EVENT_TOGGLE_POLL,
+                CARD,
+            )
+            .margin_bottom(12),
+        )
         .child(action_button("清空手环票夹", EVENT_CLEAR_BAND, CARD_HI));
 
     // ── 状态 ──
@@ -1474,6 +1542,8 @@ pub fn render_main_ui(element_id: &str) {
         };
         if first {
             psys_host_v4::timer::set_interval(15000, "device_refresh");
+            // 自动同步：定期向手环要一次票夹（手机 App 推到环上的票会经过这里进插件）
+            psys_host_v4::timer::set_interval(POLL_INTERVAL_MS, POLL_PAYLOAD);
         }
     });
     psys_host_v4::ui::render(element_id, build_main_ui());

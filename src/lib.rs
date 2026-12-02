@@ -27,6 +27,10 @@ impl event::Guest for Plugin {
                 if event_payload == "device_refresh" {
                     ui::refresh_devices().await;
                     push::register_recv_on_connected_devices().await;
+                } else if event_payload == ui::POLL_PAYLOAD {
+                    push::poll_sync().await;
+                } else if event_payload == push::SYNC_TIMEOUT_PAYLOAD {
+                    push::on_sync_timeout();
                 } else if let Some(id) = event_payload.strip_prefix(poster::TICK_PREFIX) {
                     poster::on_tick(id).await;
                 } else if let Some(token) = event_payload.strip_prefix(ui::ACK_TIMEOUT_PREFIX) {

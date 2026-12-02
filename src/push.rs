@@ -509,19 +509,61 @@ fn on_export(v: &Value) {
 
     {
         let mut st = state::lock();
+        st.sync_waiting = false;
+        if let Some(t) = st.sync_timer.take() {
+            psys_host_v4::timer::clear_timer(t);
+        }
+        st.last_sync_ms = state::now_ms();
         st.tickets = imported;
         st.open_ticket = None;
         st.band_status = if count == 0 {
             "手环票夹是空的（已同步）".to_string()
         } else {
-            format!("已从手环读取 {count} 张票 ✓")
+            format!("已从手环同步 {count} 张票 ✓")
         };
         if failed > 0 {
             st.band_status
                 .push_str(&format!("；{failed} 条格式不全已跳过"));
         }
     }
-    tracing::info!("从手环导入票夹：{count} 张（跳过 {failed} 条）");
+    tracing::info!("从手环同步票夹：{count} 张（跳过 {failed} 条）");
+}
+
+/// 自动同步：定时向手环要一次票夹。
+/// 手机 App 推给手环的票，会经过这里被插件收进来（环上的票夹就是两边共同的真相）。
+pub async fn poll_sync() {
+    let (enabled, waiting, addr) = {
+        let st = state::lock();
+        (
+            st.poll_enabled,
+            st.sync_waiting,
+            st.selected_addr
+                .clone()
+                .or_else(|| st.devices.first().map(|(a, _)| a.clone())),
+        )
+    };
+    if !enabled || waiting {
+        return;
+    }
+    let Some(addr) = addr else { return };
+    if request_export(&addr).await.is_ok() {
+        // 手环上的应用没在前台时不会回包：5 秒后放开闸门，下一轮再试
+        let mut st = state::lock();
+        st.sync_waiting = true;
+        let timer = psys_host_v4::timer::set_timeout(SYNC_TIMEOUT_MS, SYNC_TIMEOUT_PAYLOAD);
+        st.sync_timer = Some(timer);
+        tracing::info!("自动同步：已向手环请求票夹");
+    }
+}
+
+pub const SYNC_TIMEOUT_MS: u64 = 5000;
+pub const SYNC_TIMEOUT_PAYLOAD: &str = "piaolingge_sync_timeout";
+
+/// 导出请求超时：手环没开「票灵阁」时不会有回包，静默放开就好
+pub fn on_sync_timeout() {
+    let mut st = state::lock();
+    st.sync_waiting = false;
+    st.sync_timer = None;
 }
 
 /// 手环上左滑删除：`{ action:"band_delete", id }`
