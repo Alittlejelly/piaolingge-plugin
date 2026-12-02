@@ -1,0 +1,81 @@
+{
+  "protocol": "piaolingge.pickup",
+  "version": 2,
+  "items": [
+    {
+      "id": "101",
+      "brand": "瑞幸",
+      "name": "瑞幸咖啡",
+      "goods": "生椰拿铁（首创）",
+      "when": "",
+      "info": "",
+      "type": "meal",
+      "code": "A128",
+      "used": false,
+      "hasQr": false,
+      "qr": ""
+    },
+    {
+      "id": "102",
+      "brand": "顺丰",
+      "name": "顺丰速运",
+      "goods": "快递取件码",
+      "when": "",
+      "info": "",
+      "type": "package",
+      "code": "882314567890",
+      "used": false,
+      "hasQr": false,
+      "qr": ""
+    },
+    {
+      "id": "103",
+      "brand": "万达影城",
+      "name": "万达影城 · 星际穿越",
+      "goods": "",
+      "when": "",
+      "info": "7 号厅 8 排 12 座",
+      "type": "movie",
+      "code": "MT-88990011",
+      "used": false,
+      "hasQr": false,
+      "qr": ""
+    },
+    {
+      "id": "104",
+      "brand": "",
+      "name": "北京南 → 上海虹桥",
+      "goods": "",
+      "when": "",
+      "info": "",
+      "type": "train",
+      "code": "G13",
+      "used": false,
+      "hasQr": false,
+      "qr": "",
+      "travel": {
+        "from": "北京南",
+        "to": "上海虹桥",
+        "fromTime": "08:00",
+        "toTime": "12:38",
+        "duration": "4 小时 38 分",
+        "date": "2026-12-05",
+        "price": "553",
+        "seat": "07 车 12A"
+      }
+    },
+    {
+      "id": "105",
+      "brand": "大麦",
+      "name": "五月天「回到那一天」演唱会",
+      "goods": "",
+      "when": "2026-12-20 19:30",
+      "info": "国家体育场 内场 A3 区 · 1280 元",
+      "type": "music",
+      "code": "DM-20261220-A3",
+      "used": false,
+      "hasQr": true,
+      "qr": "https://m.damai.cn/damai/perform/ticket?code=DM-20261220-A3"
+    }
+  ]
+}

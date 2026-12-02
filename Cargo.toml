@@ -1,0 +1,38 @@
+[package]
+name = "piaolingge-band-sync"
+version = "1.0.7"
+edition = "2021"
+description = "票灵阁 · AstroBox 插件：把票券推送到小米手环 Pro 的「票灵阁」快应用，支持封面海报分片下发"
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+# 剪贴板读取（astrobox:psys-host-v4/clipboard）。做成开关是为了排障：
+# 某些 AstroBox 版本的 v4 链接器不给 clipboard，插件会在链接阶段失败。
+# 关掉后「从剪贴板添加」只提示改用输入框粘贴。
+default = ["clipboard"]
+clipboard = []
+
+[dependencies]
+astrobox-ng-wit = "0.4"
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+# 0.2.5 在 wasm32-wasip2 上编译不过，锁 0.2.3（与 Nexio 插件一致）
+tracing-appender = "=0.2.3"
+# 海报压图：只解 JPEG/PNG、只编 JPEG，关掉其余编解码器省体积
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+base64 = "0.22"
+# 二维码解码（从截图里取二维码内容）。关掉默认特性，避免它再拉一个 image 版本进来
+rqrr = { version = "0.9", default-features = false }
+
+[dev-dependencies]
+# 只在单测里用来生成二维码图片，验证解码链路
+qrcode = { version = "0.14", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
