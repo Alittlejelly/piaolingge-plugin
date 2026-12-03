@@ -82,6 +82,8 @@ pub struct AppState {
     pub form_poster_name: String,
     /// 当前展开操作面板的票券下标
     pub open_ticket: Option<usize>,
+    /// 正在编辑哪张票（None = 录入新票）。编辑时录入卡会预填它的字段
+    pub edit_index: Option<usize>,
 }
 
 static STATE: OnceLock<Mutex<AppState>> = OnceLock::new();
@@ -122,6 +124,7 @@ pub fn state() -> &'static Mutex<AppState> {
             form_poster: None,
             form_poster_name: String::new(),
             open_ticket: None,
+            edit_index: None,
         })
     })
 }

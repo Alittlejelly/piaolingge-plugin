@@ -18,6 +18,8 @@ pub const EVENT_FORM_FIELD_PREFIX: &str = "pg_form_field_";
 pub const EVENT_FORM_TYPE_PREFIX: &str = "pg_form_type_";
 pub const EVENT_FORM_ADD: &str = "pg_form_add";
 pub const EVENT_FORM_CLEAR: &str = "pg_form_clear";
+/// 取消编辑（不改票，回到录入状态）
+pub const EVENT_FORM_CANCEL: &str = "pg_form_cancel";
 /// 录入卡：从图片识别 / 清除二维码（不再让人手打二维码内容）
 pub const EVENT_FORM_QR_IMAGE: &str = "pg_form_qr_image";
 pub const EVENT_FORM_QR_RESET: &str = "pg_form_qr_reset";
@@ -29,6 +31,8 @@ pub const EVENT_PUSH: &str = "pg_push";
 pub const EVENT_CLEAR_BAND: &str = "pg_clear_band";
 /// 把手环里现有的票读回插件票夹（rpk 的 action=export）
 pub const EVENT_READ_BAND: &str = "pg_read_band";
+/// 演唱会票的票号/名称等编辑入口：`pg_tk_edit_<下标>`
+pub const EVENT_TK_EDIT_PREFIX: &str = "pg_tk_edit_";
 /// 票券行展开后的操作按钮：`pg_tk_<动作>_<下标>`
 pub const EVENT_TK_USED_PREFIX: &str = "pg_tk_used_";
 pub const EVENT_TK_POSTER_PREFIX: &str = "pg_tk_poster_";
@@ -103,6 +107,13 @@ pub async fn handle_ui_event(event_id: &str, event: ui::Event, payload: &str) {
         }
         return;
     }
+    if let Some(rest) = event_id.strip_prefix(EVENT_TK_EDIT_PREFIX) {
+        if let Ok(i) = rest.parse::<usize>() {
+            begin_edit(i);
+            rerender();
+        }
+        return;
+    }
     if let Some(rest) = event_id.strip_prefix(EVENT_TK_USED_PREFIX) {
         if let Ok(i) = rest.parse::<usize>() {
             toggle_used(i);
@@ -145,7 +156,10 @@ pub async fn handle_ui_event(event_id: &str, event: ui::Event, payload: &str) {
             st.form_open = !st.form_open;
             if !st.form_open {
                 st.form_clear();
+                st.form_poster = None;
+                st.form_poster_name.clear();
                 st.form_type = TicketType::Meal;
+                st.edit_index = None;
             }
             st.form_key += 1;
             st.open_ticket = None;
@@ -175,6 +189,10 @@ pub async fn handle_ui_event(event_id: &str, event: ui::Event, payload: &str) {
             st.form_type = TicketType::Meal;
             st.form_key += 1;
             drop(st);
+            rerender();
+        }
+        EVENT_FORM_CANCEL => {
+            cancel_edit();
             rerender();
         }
         EVENT_ADD_CLIPBOARD => add_from_clipboard().await,
@@ -302,7 +320,74 @@ async fn attach_poster(idx: usize) {
     push_quietly().await;
 }
 
-// ────────────────────────── 录入 ──────────────────────────
+// ────────────────────────── 录入 / 编辑 ──────────────────────────
+
+/// 把一张票摊回录入表单的字段值（编辑时用来预填）
+fn form_values_for(t: &Ticket) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = vec![
+        ("code".into(), t.code.clone()),
+        ("qr".into(), t.qr.clone()),
+    ];
+    match t.ty {
+        TicketType::Music => {
+            out.push(("name".into(), t.name.clone()));
+            out.push(("when".into(), t.when.clone()));
+            out.push(("info".into(), t.info.clone()));
+            // 二维码本身就是链接时，顺便回填到「大麦链接」那格，方便改
+            if t.qr.starts_with("http") {
+                out.push(("link".into(), t.qr.clone()));
+            }
+        }
+        TicketType::Train | TicketType::Flight => {
+            if let Some(tr) = &t.travel {
+                out.push(("from".into(), tr.from.clone()));
+                out.push(("to".into(), tr.to.clone()));
+                out.push(("date".into(), tr.date.clone()));
+                out.push(("seat".into(), tr.seat.clone()));
+                out.push(("from_time".into(), tr.from_time.clone()));
+                out.push(("to_time".into(), tr.to_time.clone()));
+            }
+        }
+        _ => {
+            out.push(("brand".into(), t.brand.clone()));
+            out.push(("name".into(), t.name.clone()));
+        }
+    }
+    out
+}
+
+/// 进入编辑：把票的字段填进录入卡并展开它
+fn begin_edit(idx: usize) {
+    let mut st = state::lock();
+    let Some(t) = st.tickets.get(idx).cloned() else {
+        return;
+    };
+    st.form_values = form_values_for(&t);
+    st.form_type = t.ty;
+    st.form_poster = t.poster.clone();
+    st.form_poster_name = t.poster_name.clone();
+    st.form_open = true;
+    st.edit_index = Some(idx);
+    st.open_ticket = None;
+    // 换 key → 输入框重新挂载，defaultValue 就是上面这些回填值
+    st.form_key += 1;
+    st.status = format!("正在编辑「{}」：改完点「保存修改」", t.display_name());
+}
+
+/// 放弃编辑
+fn cancel_edit() {
+    let mut st = state::lock();
+    if st.edit_index.is_none() {
+        return;
+    }
+    st.edit_index = None;
+    st.form_clear();
+    st.form_poster = None;
+    st.form_poster_name.clear();
+    st.form_type = TicketType::Meal;
+    st.form_key += 1;
+    st.status = "已取消编辑".into();
+}
 
 /// 表单字段：不同的票要填的东西不一样，所以字段是按类型现算的
 struct FieldSpec {
@@ -465,25 +550,43 @@ async fn submit_form() {
     let has_qr = row.has_qr();
     {
         let mut st = state::lock();
-        st.add_tickets(vec![row]);
+        if let Some(idx) = st.edit_index.take() {
+            // 编辑保存：id / 时间戳保留；封面是本机文件，没换图就沿用原来的
+            if let Some(old) = st.tickets.get(idx).cloned() {
+                if row.poster.is_none() {
+                    row.poster = old.poster;
+                    row.poster_name = old.poster_name;
+                }
+                row.id = old.id;
+                row.at = old.at;
+            }
+            if idx < st.tickets.len() {
+                st.tickets[idx] = row;
+            }
+            st.status = format!("已保存「{label}」的修改");
+            // 编辑完就收起表单，视线回到票夹
+            st.form_open = false;
+        } else {
+            st.add_tickets(vec![row]);
+            let mut note = String::new();
+            if has_qr {
+                note.push_str("，带二维码");
+            }
+            if has_poster {
+                note.push_str("，带封面");
+            }
+            st.status = format!("已添加「{label}」，类型{type_label}{note}");
+            // 类型保留：连着录同类票时不用每次重选；表单保持展开
+        }
         st.form_clear();
         st.form_poster = None;
         st.form_poster_name.clear();
-        // 类型保留：连着录同类票时不用每次重选
-        // 换 key 让输入框重新挂载（=清空），表单保持展开方便连着录下一张
+        // 换 key 让输入框重新挂载（=清空）
         st.form_key += 1;
         st.open_ticket = None;
-        let mut note = String::new();
-        if has_qr {
-            note.push_str("，带二维码");
-        }
-        if has_poster {
-            note.push_str("，带封面");
-        }
-        st.status = format!("已添加「{label}」，类型{type_label}{note}");
     }
     rerender();
-    // 加完直接推一次：环上的票夹是插件/App 共同的真相，早推过去下一轮自动同步就不会抹掉它
+    // 改完直接推一次：环上的票夹是插件/App 共同的真相，早推过去下一轮自动同步就不会抹掉它
     push_quietly().await;
 }
 
@@ -1028,6 +1131,10 @@ struct Snapshot {
     /// 自动同步开关 + 上次同步的文案
     poll_enabled: bool,
     last_sync_text: String,
+    /// 录入表单的字段值（编辑时用来做 defaultValue 预填）
+    form_values: Vec<(String, String)>,
+    /// 正在编辑的票券下标
+    edit_index: Option<usize>,
 }
 
 fn snapshot(st: &AppState) -> Snapshot {
@@ -1068,6 +1175,8 @@ fn snapshot(st: &AppState) -> Snapshot {
         form_poster_name: st.form_poster_name.clone(),
         poll_enabled: st.poll_enabled,
         last_sync_text: ago_text(st.last_sync_ms),
+        form_values: st.form_values.clone(),
+        edit_index: st.edit_index,
     }
 }
 
@@ -1257,6 +1366,11 @@ pub fn build_main_ui() -> ui::Element {
                         if row.used { "标记未使用" } else { "标记已使用" },
                         &format!("{EVENT_TK_USED_PREFIX}{i}"),
                         CARD_HI,
+                    ))
+                    .child(small_button(
+                        "编辑",
+                        &format!("{EVENT_TK_EDIT_PREFIX}{i}"),
+                        CARD_HI,
                     ));
 
                 // 二维码：点按钮导入图片（解码器会按整图 + 六个候选区块去找，正相反相都试）
@@ -1303,12 +1417,13 @@ pub fn build_main_ui() -> ui::Element {
     }
     root = root.child(list_card.margin_bottom(12));
 
-    // ── 录入（页面内输入框：宿主没实现 Input 这个 dialog 组合）──
+    // ── 录入 / 编辑（页面内输入框：宿主没实现 Input 这个 dialog 组合）──
     let paste_label = if cfg!(feature = "clipboard") {
         "从剪贴板添加"
     } else {
         "粘贴文本添加"
     };
+    let editing = snap.edit_index.is_some();
     let form_hint = match snap.form_type {
         TicketType::Train | TicketType::Flight => {
             "行程填得越全，手环上的行程卡越完整（时刻留空由手环自己算时长）"
@@ -1317,14 +1432,29 @@ pub fn build_main_ui() -> ui::Element {
         _ => "「码」必填，其余可空",
     };
     let mut input_card = card()
-        .child(text("录入", 16, WHITE))
-        .child(text(form_hint, 12, MUTED));
+        .child(text(if editing { "编辑票券" } else { "录入" }, 16, WHITE))
+        .child(text(
+            if editing {
+                "改完点「保存修改」；想放弃就点「取消编辑」"
+            } else {
+                form_hint
+            },
+            12,
+            MUTED,
+        ));
 
     if snap.form_open {
         let key = snap.form_key;
-        // 注意：不给 value，让输入框自己持有文字。
-        // 之前传 value 时，任何一次重渲染都会把用户刚敲的字冲掉（表现为"打字不显示"）。
+        // 用 defaultValue 而不是 value：宿主把它透传给 React 的 defaultValue
+        // （只在挂载时生效），所以既能预填、又不会被"受控但没 onChange"变成只读。
+        // 传 value 的后果前面踩过：文字打不进去。
         let field = |f: &FieldSpec| {
+            let current = snap
+                .form_values
+                .iter()
+                .find(|(k, _)| k == f.key)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
             ui::Element::new(ui::ElementType::Input, None)
                 .on(
                     ui::Event::Input,
@@ -1338,8 +1468,9 @@ pub fn build_main_ui() -> ui::Element {
                 .margin_top(6)
                 .size(14)
                 .text_color(WHITE)
-                // key 里带 form_key：加完一张票换 key，输入框重新挂载即清空
+                // key 里带 form_key：加完/编辑完换 key，输入框重新挂载
                 .prop("key", &format!("{}-{key}", f.key))
+                .prop("defaultValue", &current)
                 .prop("placeholder", f.placeholder)
         };
 
@@ -1424,7 +1555,11 @@ pub fn build_main_ui() -> ui::Element {
                         .flex_direction(ui::FlexDirection::Row)
                         .width_half()
                         .padding_right(4)
-                        .child(small_button("添加", EVENT_FORM_ADD, BLUE)),
+                        .child(small_button(
+                            if editing { "保存修改" } else { "添加" },
+                            EVENT_FORM_ADD,
+                            BLUE,
+                        )),
                 )
                 .child(
                     ui::Element::new(ui::ElementType::Div, None)
@@ -1432,7 +1567,11 @@ pub fn build_main_ui() -> ui::Element {
                         .flex_direction(ui::FlexDirection::Row)
                         .width_half()
                         .padding_left(4)
-                        .child(small_button("清空", EVENT_FORM_CLEAR, CARD_HI)),
+                        .child(if editing {
+                            small_button("取消编辑", EVENT_FORM_CANCEL, CARD_HI)
+                        } else {
+                            small_button("清空", EVENT_FORM_CLEAR, CARD_HI)
+                        }),
                 ),
         );
     }
@@ -1445,7 +1584,11 @@ pub fn build_main_ui() -> ui::Element {
             .gap(8)
             .margin_top(6)
             .child(action_button(
-                if snap.form_open { "收起输入框" } else { "手动添加" },
+                if snap.form_open {
+                    "收起输入框"
+                } else {
+                    "手动添加"
+                },
                 EVENT_FORM_TOGGLE,
                 CARD_HI,
             ))
@@ -1672,5 +1815,64 @@ mod tests {
             found += 1;
         }
         assert_eq!(found, 7);
+    }
+
+    /// 编辑票券：录入卡要能按票种把字段回填出来
+    #[test]
+    fn edit_form_prefills_fields() {
+        let pick = |v: &[(String, String)], k: &str| -> String {
+            v.iter()
+                .find(|(x, _)| x == k)
+                .map(|(_, y)| y.clone())
+                .unwrap_or_default()
+        };
+
+        // 取餐码：品牌 / 码
+        let meal = Ticket {
+            id: "1".into(),
+            brand: "瑞幸".into(),
+            code: "A128".into(),
+            ty: TicketType::Meal,
+            ..Default::default()
+        };
+        let v = form_values_for(&meal);
+        assert_eq!(pick(&v, "brand"), "瑞幸");
+        assert_eq!(pick(&v, "code"), "A128");
+
+        // 火车票：行程字段一个都不能少
+        let train = Ticket {
+            id: "2".into(),
+            code: "G13".into(),
+            ty: TicketType::Train,
+            travel: Some(crate::ticket::Travel {
+                from: "北京南".into(),
+                to: "上海虹桥".into(),
+                from_time: "08:00".into(),
+                to_time: "12:38".into(),
+                date: "2026-12-05".into(),
+                seat: "07车12A".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let v = form_values_for(&train);
+        assert_eq!(pick(&v, "code"), "G13");
+        assert_eq!(pick(&v, "from"), "北京南");
+        assert_eq!(pick(&v, "to"), "上海虹桥");
+        assert_eq!(pick(&v, "from_time"), "08:00");
+        assert_eq!(pick(&v, "seat"), "07车12A");
+
+        // 演唱会：二维码是链接时回填到 link
+        let music = Ticket {
+            id: "3".into(),
+            name: "五月天".into(),
+            code: "A3".into(),
+            ty: TicketType::Music,
+            qr: "https://m.damai.cn/x".into(),
+            ..Default::default()
+        };
+        let v = form_values_for(&music);
+        assert_eq!(pick(&v, "name"), "五月天");
+        assert_eq!(pick(&v, "link"), "https://m.damai.cn/x");
     }
 }
