@@ -59,6 +59,32 @@ pub async fn register_recv_on_connected_devices() {
     }
 }
 
+/// 清空**目标设备**的票夹（显式的 action=clear）
+pub async fn clear_selected() -> String {
+    let target = {
+        let st = state::lock();
+        st.selected_addr.clone().and_then(|addr| {
+            st.devices
+                .iter()
+                .find(|(a, _)| *a == addr)
+                .map(|(a, n)| (a.clone(), n.clone()))
+        })
+    };
+    let Some((addr, name)) = target else {
+        return "没有选中目标设备".into();
+    };
+    let payload = json!({
+        "protocol": PROTOCOL,
+        "version": VERSION,
+        "action": "clear",
+        "items": [],
+    });
+    match send_json(&addr, &payload).await {
+        Ok(()) => format!("已清空「{name}」上的票夹 ✓"),
+        Err(e) => format!("清空「{name}」失败：{e}"),
+    }
+}
+
 /// 往指定地址发一包（JSON 字符串）
 pub async fn send_json(addr: &str, value: &Value) -> Result<(), String> {
     psys_host_v4::interconnect::send_qaic_message(
@@ -103,7 +129,7 @@ pub struct PushOutcome {
     pub count: usize,
     pub targets: usize,
     pub ok: usize,
-    /// 因为超过手环容量被截掉的张数（在 push_all 里算好，避免 message() 再去拿锁）
+    /// 因为超过手环容量被截掉的张数（在 push_selected 里算好，避免 message() 再去拿锁）
     pub skipped: usize,
     pub lines: Vec<String>,
 }
@@ -132,37 +158,61 @@ impl PushOutcome {
     }
 }
 
-/// 把当前票夹推给所有已连接设备（票夹空时什么都不发，返回 ok=0）
-pub async fn push_all() -> PushOutcome {
-    let (payload, count, skipped) = {
+/// 把当前票夹推给**目标设备**（页面「手环」卡里选中的那台）。
+///
+/// 只推给目标设备：多设备同时连着时，若把 A 的票夹推给 B，两边的票就串了。
+/// 插件票夹始终等于「目标设备的票夹」，换设备请先在卡片里切换。
+pub async fn push_selected() -> PushOutcome {
+    let (payload, count, skipped, target) = {
         let st = state::lock();
         let pushable = st.pushable();
         let cap = st.cap();
+        let target = st.selected_addr.clone().and_then(|addr| {
+            st.devices
+                .iter()
+                .find(|(a, _)| *a == addr)
+                .map(|(a, n)| (a.clone(), n.clone()))
+        });
         match build_payload(&pushable, cap) {
-            Some((p, c)) => (Some(p), c, pushable.len().saturating_sub(c)),
-            None => (None, 0, 0),
+            Some((p, c)) => (Some(p), c, pushable.len().saturating_sub(c), target),
+            None => (None, 0, 0, target),
         }
     };
-    let devices = connected_devices().await;
-    let mut ok = 0usize;
-    let mut lines = Vec::new();
-    if let Some(payload) = &payload {
-        for d in &devices {
-            match send_json(&d.addr, payload).await {
-                Ok(()) => {
-                    ok += 1;
-                    lines.push(format!("「{}」成功", d.name));
-                }
-                Err(e) => lines.push(format!("「{}」失败：{}", d.name, e)),
-            }
-        }
-    }
-    PushOutcome {
-        count,
-        targets: if payload.is_some() { devices.len() } else { 0 },
-        ok,
-        skipped,
-        lines,
+
+    let Some((addr, name)) = target else {
+        return PushOutcome {
+            count,
+            targets: 0,
+            ok: 0,
+            skipped,
+            lines: Vec::new(),
+        };
+    };
+    let Some(payload) = payload else {
+        return PushOutcome {
+            count: 0,
+            targets: 0,
+            ok: 0,
+            skipped: 0,
+            lines: Vec::new(),
+        };
+    };
+
+    match send_json(&addr, &payload).await {
+        Ok(()) => PushOutcome {
+            count,
+            targets: 1,
+            ok: 1,
+            skipped,
+            lines: vec![format!("「{name}」成功")],
+        },
+        Err(e) => PushOutcome {
+            count,
+            targets: 1,
+            ok: 0,
+            skipped,
+            lines: vec![format!("「{name}」失败：{e}")],
+        },
     }
 }
 
@@ -192,34 +242,9 @@ pub async fn request_export(addr: &str) -> Result<(), String> {
     send_json(addr, &req).await
 }
 
-/// 清空手环票夹（action=clear）
+/// 清空票夹：只清**目标设备**（多设备时不清别的设备）
 pub async fn clear_band() -> String {
-    let payload = json!({
-        "protocol": PROTOCOL,
-        "version": VERSION,
-        "action": "clear",
-        "items": [],
-    });
-    let devices = connected_devices().await;
-    if devices.is_empty() {
-        return "未找到已连接的手环".into();
-    }
-    let mut ok = 0usize;
-    let mut lines = Vec::new();
-    for d in &devices {
-        match send_json(&d.addr, &payload).await {
-            Ok(()) => {
-                ok += 1;
-                lines.push(format!("「{}」成功", d.name));
-            }
-            Err(e) => lines.push(format!("「{}」失败：{}", d.name, e)),
-        }
-    }
-    if ok == devices.len() {
-        format!("已清空 {} 台设备上的票夹 ✓", ok)
-    } else {
-        format!("清空完成 {}/{}：{}", ok, devices.len(), lines.join("；"))
-    }
+    clear_selected().await
 }
 
 // ────────────────────────── 上行消息 ──────────────────────────
@@ -375,7 +400,7 @@ pub async fn on_band_message(payload: &str) {
             crate::poster::on_ack(addr, id, missing);
         }
         (_, "request") => on_request_push(addr).await,
-        (_, "export") => on_export(&v),
+        (_, "export") => on_export(addr, &v),
         (_, "band_delete") => on_band_delete(&v),
         (_, "navi_request") => {
             // 本插件不做高德导航帧转发：手环进导航页时不回包即可
@@ -430,48 +455,55 @@ fn on_band_info(v: &Value) {
 }
 
 /// 手环冷启动 / 重连时主动要整表。
-/// 插件票夹是空的时候（比如 AstroBox 刚重启）**不回空表**，转而把手环里的票读上来，
-/// 这样「插件侧票夹」就等于「手环内票券」，也不会把表上的票清掉。
+///
+/// **只服务目标设备**：多设备同时连着时，把目标设备的票夹推给别的设备会让两边数据串掉，
+/// 所以非目标设备的请求直接忽略（它自己那份票不动）。
+/// 插件票夹是空的时候（AstroBox 刚重启）也不回空表，改成反过来读手环。
 async fn on_request_push(addr: Option<String>) {
+    let selected = state::lock().selected_addr.clone();
+
+    if let (Some(a), Some(s)) = (addr.as_ref(), selected.as_ref()) {
+        if a != s {
+            tracing::info!("忽略非目标设备 {a} 的数据请求（当前目标设备是 {s}）");
+            return;
+        }
+    }
+    let target = addr.clone().or_else(|| selected.clone());
+    let Some(target) = target else {
+        tracing::info!("手环请求票夹，但没有可用的目标设备，忽略");
+        return;
+    };
+
     let empty = state::lock().pushable().is_empty();
     if empty {
-        let msg = match addr {
-            Some(a) => match request_export(&a).await {
-                Ok(()) => "手环来要数据，但插件票夹是空的 → 改成从手环读票夹".to_string(),
-                Err(e) => format!("手环来要数据，插件票夹是空的；回读失败：{e}"),
-            },
-            None => {
-                let mut ok = 0usize;
-                for d in connected_devices().await {
-                    if request_export(&d.addr).await.is_ok() {
-                        ok += 1;
-                    }
-                }
-                format!("手环来要数据，但插件票夹是空的 → 改成从 {ok} 台设备读票夹")
-            }
+        let msg = match request_export(&target).await {
+            Ok(()) => "手环来要数据，但插件票夹是空的 → 改成从手环读票夹".to_string(),
+            Err(e) => format!("手环来要数据，插件票夹是空的；回读失败：{e}"),
         };
         tracing::info!("{msg}");
         state::lock().push_status = msg;
         return;
     }
 
-    let msg = match addr {
-        Some(a) => match push_to_device(&a).await {
-            Ok(n) => format!("手环请求票夹 → 已回推 {n} 张"),
-            Err(e) => format!("手环请求票夹 → 回推失败：{e}"),
-        },
-        None => {
-            let outcome = push_all().await;
-            let msg = outcome.message();
-            format!("手环请求票夹 → {msg}")
-        }
+    let msg = match push_to_device(&target).await {
+        Ok(n) => format!("手环请求票夹 → 已回推 {n} 张"),
+        Err(e) => format!("手环请求票夹 → 回推失败：{e}"),
     };
     tracing::info!("{msg}");
     state::lock().push_status = msg;
 }
 
 /// 手环回传的整表：`{ action:"export", ok:true, items:[…] }`
-fn on_export(v: &Value) {
+///
+/// 只认**目标设备**的回传：多设备同时连着时，别的设备的票夹不能覆盖插件票夹，
+/// 否则再推回去就把两台的票串在一起了。
+fn on_export(addr: Option<String>, v: &Value) {
+    if let (Some(a), Some(sel)) = (addr.as_ref(), state::lock().selected_addr.as_ref()) {
+        if a != sel {
+            tracing::info!("忽略非目标设备 {a} 的票夹回传（当前目标设备 {sel}）");
+            return;
+        }
+    }
     // 兼容 items 直接放顶层，或包在 payload 里
     let rows = v
         .get("items")
@@ -507,6 +539,21 @@ fn on_export(v: &Value) {
         }
     }
 
+    // 手环上没有、但本地有、也不是在手环上删掉的票 = 还没推上去的新票。
+    // 这种票必须留着，否则「加完票关掉页面再打开」就会被一次同步清空。
+    let mut kept = 0usize;
+    {
+        let st = state::lock();
+        let band_ids: Vec<String> = imported.iter().map(|t| t.id.clone()).collect();
+        for t in st.tickets.iter() {
+            let on_band = band_ids.iter().any(|id| id == &t.id);
+            if !on_band && !st.band_deleted.contains(&t.id) {
+                imported.push(t.clone());
+                kept += 1;
+            }
+        }
+    }
+
     {
         let mut st = state::lock();
         st.sync_waiting = false;
@@ -521,12 +568,16 @@ fn on_export(v: &Value) {
         } else {
             format!("已从手环同步 {count} 张票 ✓")
         };
+        if kept > 0 {
+            st.band_status
+                .push_str(&format!("；另有 {kept} 张本地新票还没推送"));
+        }
         if failed > 0 {
             st.band_status
                 .push_str(&format!("；{failed} 条格式不全已跳过"));
         }
     }
-    tracing::info!("从手环同步票夹：{count} 张（跳过 {failed} 条）");
+    tracing::info!("从手环同步票夹：{count} 张（本地未推送 {kept} 张，跳过 {failed} 条）");
 }
 
 /// 自动同步：定时向手环要一次票夹。

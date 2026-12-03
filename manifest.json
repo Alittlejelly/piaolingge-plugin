@@ -1,7 +1,7 @@
 {
     "name": "票灵阁推送器",
     "icon": "icon.png",
-    "version": "1.0.1",
+    "version": "1.0.2",
     "description": "把票夹里的取餐码 / 取件码 / 各类票券推送到小米手环的「票灵阁」快应用；票夹可与手环双向同步，按票种给不同录入字段，支持新增与编辑票券，二维码与演唱会封面都从图片导入",
     "author": "一個小果凍",
     "website": "https://github.com/Alittlejelly/piaolingge-plugin",

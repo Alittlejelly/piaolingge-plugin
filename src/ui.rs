@@ -68,8 +68,7 @@ pub async fn handle_ui_event(event_id: &str, event: ui::Event, payload: &str) {
     }
     if let Some(idx) = event_id.strip_prefix(EVENT_DEVICE_PICK_PREFIX) {
         if let Ok(i) = idx.parse::<usize>() {
-            pick_device(i);
-            rerender();
+            pick_device(i).await;
         }
         return;
     }
@@ -225,10 +224,63 @@ fn parse_input_value(payload: &str) -> String {
     payload.to_string()
 }
 
-fn pick_device(i: usize) {
-    let mut st = state::lock();
-    if let Some((addr, _)) = st.devices.get(i).cloned() {
-        st.selected_addr = Some(addr);
+/// 切换目标设备。换设备后立刻向新设备要一次票夹——
+/// 插件票夹始终对应「目标设备」，不拉就会把上一台设备的票显示成这一台的。
+async fn pick_device(i: usize) {
+    let chosen = { state::lock().devices.get(i).cloned() };
+    if let Some((addr, name)) = chosen {
+        state::lock().status = format!("已切到「{name}」，正在同步它的票夹…");
+        adopt_device(addr, name).await;
+    }
+}
+
+/// 把某个设备认定为当前目标设备，并且**立刻**让它重新发一次票夹。
+/// 首次打开页面、手动切设备、手环重连换了地址都走这里：插件票夹 == 当前目标设备的票夹，
+/// 换了设备不重新拉，就会拿上一台的票去推这一台，两边数据串掉。
+async fn adopt_device(addr: String, name: String) {
+    {
+        let mut st = state::lock();
+        if st.selected_addr.as_deref() != Some(addr.as_str()) {
+            // 换设备等于换了一份票夹：旧数据先清掉，免得两边串
+            st.tickets.clear();
+            st.band_deleted.clear();
+            st.poster_cache.clear();
+        }
+        st.selected_addr = Some(addr.clone());
+        st.sync_waiting = false;
+    }
+    // 表单可能开着（用户在打字），用 for_band 版本避免重画丢字
+    rerender_for_band();
+    request_sync_now(&addr, &name).await;
+}
+
+/// 立刻向指定设备要一次票夹（首次打开页面、切换设备时用）
+async fn request_sync_now(addr: &str, name: &str) {
+    {
+        let mut st = state::lock();
+        if let Some(t) = st.sync_timer.take() {
+            psys_host_v4::timer::clear_timer(t);
+        }
+        st.sync_waiting = true;
+    }
+    match crate::push::request_export(addr).await {
+        Ok(()) => {
+            let mut st = state::lock();
+            let timer = psys_host_v4::timer::set_timeout(
+                crate::push::SYNC_TIMEOUT_MS,
+                crate::push::SYNC_TIMEOUT_PAYLOAD,
+            );
+            st.sync_timer = Some(timer);
+            st.status = format!("已向「{name}」请求票夹（手环上要打开着「票灵阁」）");
+        }
+        Err(e) => {
+            {
+                let mut st = state::lock();
+                st.sync_waiting = false;
+                st.status = format!("向「{name}」请求票夹失败：{e}");
+            }
+            rerender();
+        }
     }
 }
 
@@ -771,7 +823,7 @@ async fn push_quietly() {
     if !has_ticket || !has_device {
         return;
     }
-    let outcome = crate::push::push_all().await;
+    let outcome = crate::push::push_selected().await;
     state::lock().push_status = format!("已自动同步：{}", outcome.message());
     rerender_for_band();
 }
@@ -849,6 +901,12 @@ fn normalize_clipboard(text: &str) -> String {
 async fn push_flow() {
     {
         let st = state::lock();
+        if st.selected_addr.is_none() || st.devices.is_empty() {
+            drop(st);
+            set_status("没有已连接的手环，请先在 AstroBox 里连接设备");
+            rerender();
+            return;
+        }
         if st.pushable().is_empty() {
             drop(st);
             set_status("票夹里还没有能推的票（需要有码）");
@@ -859,7 +917,7 @@ async fn push_flow() {
     state::lock().push_status = "正在推送…".into();
     rerender();
 
-    let outcome = crate::push::push_all().await;
+    let outcome = crate::push::push_selected().await;
     tracing::info!(
         "整表推送：{} 张（截断 {} 张），目标 {} 台，成功 {} 台",
         outcome.count,
@@ -969,7 +1027,7 @@ async fn read_band_flow() {
 /// 设备列表没变就不重渲染——15 秒一次的定时刷新每次都重建 UI 会让人觉得卡。
 pub async fn refresh_devices() {
     let devices = crate::push::connected_devices().await;
-    let changed = {
+    let (changed, retarget) = {
         let mut st = state::lock();
         let next: Vec<(String, String)> = devices
             .iter()
@@ -982,19 +1040,28 @@ pub async fn refresh_devices() {
             .as_ref()
             .map(|a| st.devices.iter().any(|(addr, _)| addr == a))
             .unwrap_or(false);
-        let reselected = if !still {
-            let first = st.devices.first().map(|(a, _)| a.clone());
-            let changed = first != st.selected_addr;
-            st.selected_addr = first;
-            changed
-        } else {
-            false
-        };
-        changed || reselected
+        let mut retarget = None;
+        if !still {
+            // 原来那台掉线了：改选第一台，并且必须让它重新发一次票夹
+            match st.devices.first().cloned() {
+                Some((addr, name)) => {
+                    let differed = st.selected_addr.as_deref() != Some(addr.as_str());
+                    st.selected_addr = Some(addr.clone());
+                    if differed {
+                        retarget = Some((addr, name));
+                    }
+                }
+                None => st.selected_addr = None,
+            }
+        }
+        (changed || retarget.is_some(), retarget)
     };
     if changed {
         // 设备变动（比如手环重连）也不能在用户打字时把界面重画一遍
         rerender_for_band();
+    }
+    if let Some((addr, name)) = retarget {
+        adopt_device(addr, name).await;
     }
 }
 
@@ -1217,7 +1284,7 @@ pub fn build_main_ui() -> ui::Element {
             if snap.devices.is_empty() {
                 "未发现设备，请先在 AstroBox 中连接手环"
             } else {
-                "点击选择要推送的设备"
+                "点一下切换目标手环：票夹只跟这台同步，切过去会自动重新拉一次"
             },
             12,
             MUTED,
@@ -1667,6 +1734,11 @@ pub fn build_main_ui() -> ui::Element {
             "「已使用」的票手环不显示——用完之后标记一下，列表就干净了。",
             12,
             MUTED,
+        ))
+        .child(text(
+            "多台手环同时连着时，票夹只对应上面打 ✓ 的那台；换手环会重新拉一次它的票夹。",
+            12,
+            MUTED,
         ));
 
     root
@@ -1687,6 +1759,22 @@ pub fn render_main_ui(element_id: &str) {
             psys_host_v4::timer::set_interval(15000, "device_refresh");
             // 自动同步：定期向手环要一次票夹（手机 App 推到环上的票会经过这里进插件）
             psys_host_v4::timer::set_interval(POLL_INTERVAL_MS, POLL_PAYLOAD);
+        }
+        // 打开页面就把票夹对齐手环：手环那边可能已经被 App 改过、或者换了另一台设备，
+        // 不主动要一次就会拿着旧数据去推。
+        let target = {
+            let st = state::lock();
+            match st.selected_addr.clone() {
+                Some(addr) if !st.sync_waiting => st
+                    .devices
+                    .iter()
+                    .find(|(a, _)| *a == addr)
+                    .cloned(),
+                _ => None,
+            }
+        };
+        if let Some((addr, name)) = target {
+            request_sync_now(&addr, &name).await;
         }
     });
     psys_host_v4::ui::render(element_id, build_main_ui());
