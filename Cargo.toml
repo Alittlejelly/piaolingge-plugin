@@ -1,6 +1,6 @@
 [package]
 name = "piaolingge-band-sync"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "票灵阁 · AstroBox 插件：把票券推送到小米手环 Pro 的「票灵阁」快应用，支持封面海报分片下发"
 
