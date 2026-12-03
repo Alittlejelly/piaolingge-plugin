@@ -992,10 +992,25 @@ pub async fn on_ack_timeout(token: u64) {
 }
 
 async fn clear_band_flow() {
-    state::lock().push_status = "正在清空手环票夹…".into();
+    state::lock().push_status = "正在清空票夹…".into();
     rerender();
-    let msg = crate::push::clear_band().await;
-    state::lock().push_status = msg;
+    let (sent, msg) = crate::push::clear_band().await;
+    {
+        let mut st = state::lock();
+        if sent {
+            // 插件票夹是「手环票夹」的镜像：只清手环、不清本地，
+            // 下一轮自动同步（或手环来要数据）就会把本地这些票又推回去。
+            st.tickets.clear();
+            st.open_ticket = None;
+            st.edit_index = None;
+            st.poster_cache.clear();
+            st.band_deleted.clear();
+            st.band_status = "票夹已清空".into();
+            st.push_status = format!("{msg} ✓　插件里的票夹也一起清空了");
+        } else {
+            st.push_status = msg;
+        }
+    }
     rerender();
 }
 
@@ -1698,7 +1713,12 @@ pub fn build_main_ui() -> ui::Element {
             )
             .margin_bottom(12),
         )
-        .child(action_button("清空手环票夹", EVENT_CLEAR_BAND, CARD_HI));
+        .child(text(
+            "「清空」会把手环和插件里的票一起清掉（插件票夹＝手环票夹，只清一边下一轮又会同步回来）。",
+            12,
+            MUTED,
+        ).margin_bottom(8))
+        .child(action_button("清空票夹（手环 + 插件）", EVENT_CLEAR_BAND, CARD_HI));
 
     // ── 状态 ──
     let statuses: Vec<(&str, &String)> = [

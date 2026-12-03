@@ -59,8 +59,9 @@ pub async fn register_recv_on_connected_devices() {
     }
 }
 
-/// 清空**目标设备**的票夹（显式的 action=clear）
-pub async fn clear_selected() -> String {
+/// 清空**目标设备**的票夹（显式的 action=clear）。
+/// 返回 (是否已发出, 文案)：只有真发出去了，调用方才应该把插件票夹也清掉。
+pub async fn clear_selected() -> (bool, String) {
     let target = {
         let st = state::lock();
         st.selected_addr.clone().and_then(|addr| {
@@ -71,7 +72,7 @@ pub async fn clear_selected() -> String {
         })
     };
     let Some((addr, name)) = target else {
-        return "没有选中目标设备".into();
+        return (false, "没有选中目标设备".into());
     };
     let payload = json!({
         "protocol": PROTOCOL,
@@ -80,8 +81,8 @@ pub async fn clear_selected() -> String {
         "items": [],
     });
     match send_json(&addr, &payload).await {
-        Ok(()) => format!("已清空「{name}」上的票夹 ✓"),
-        Err(e) => format!("清空「{name}」失败：{e}"),
+        Ok(()) => (true, format!("已清空「{name}」的票夹")),
+        Err(e) => (false, format!("清空「{name}」失败：{e}")),
     }
 }
 
@@ -243,7 +244,7 @@ pub async fn request_export(addr: &str) -> Result<(), String> {
 }
 
 /// 清空票夹：只清**目标设备**（多设备时不清别的设备）
-pub async fn clear_band() -> String {
+pub async fn clear_band() -> (bool, String) {
     clear_selected().await
 }
 
